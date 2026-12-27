@@ -2,7 +2,7 @@
   "name": "local-diff-review",
   "displayName": "Local Diff Review",
   "description": "Review any Git baseline against your working tree with native diffs, inline comments and LLM-ready exports.",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "publisher": "DynamicLoader",
   "repository": {
     "type": "git",
@@ -261,6 +261,11 @@
           "type": "string",
           "default": "git",
           "description": "Git executable path."
+        },
+        "localdiffreview.inlineBlame": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show lightweight inline Git blame on the active line inside review diff editors."
         }
       }
     }

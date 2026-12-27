@@ -6,6 +6,7 @@
 
 - **任意 Git 基线**：对比分支、commit、标签或 `HEAD~N` 与当前工作区，包含未保存的编辑。
 - **原生 diff**：临时预览标签；右侧直接编辑真实文件，继续使用已有语言扩展。
+- **轻量 Git Blame**：在评审 diff 的当前行尾显示作者、相对时间和提交摘要，悬浮查看详情（左右两侧均支持，不影响普通编辑器）。
 - **行评论**：支持左右两侧、单行或多行选区；可编辑、解决、重开和删除。
 - **逐文件评审**：左侧勾选已评审文件，展开文件查看评论；勾选不触发 Git 扫描。
 - **文件列表**：主要显示文件名，悬浮查看绝对路径；同名文件在名称后附带完整仓库内路径。
@@ -30,6 +31,6 @@
 - 评审存储在 VS Code 工作区状态中，不写入代码；目前不支持导入导出的 JSON。
 - 外部修改未显示时，点击 **Refresh Changes**；过期评论可用 **Attach Comment to Current Selection** 重新定位。
 - 右侧遵循原有保存与格式化设置；左侧为只读基线。二进制文件不支持行评论。
-- 配置项：`localdiffreview.contextLines`、`localdiffreview.includeResolvedInExport`、`localdiffreview.gitPath`。
+- 配置项：`localdiffreview.contextLines`、`localdiffreview.includeResolvedInExport`、`localdiffreview.gitPath`、`localdiffreview.inlineBlame`。
 
 BSD-3-Clause，见 `LICENSE`。

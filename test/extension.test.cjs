@@ -40,6 +40,13 @@ class Range {
     if (typeof a === 'number') { this.start = new Position(a, b); this.end = new Position(c, d); }
     else { this.start = a; this.end = b; }
   }
+  get active() { return this.end; }
+}
+class MarkdownString {
+  constructor(value = '') { this.value = value; this.isTrusted = false; }
+}
+class TabInputTextDiff {
+  constructor(original, modified) { Object.assign(this, { original, modified }); }
 }
 class EventEmitter {
   listeners = new Set();
@@ -49,13 +56,15 @@ class EventEmitter {
 }
 const documents = new Map(), providers = new Map(), treeViews = new Map(), commands = new Map(), calls = [];
 const documentChanges = new EventEmitter(), documentSaves = new EventEmitter(), windowChanges = new EventEmitter();
+const activeEditorChanges = new EventEmitter(), selectionChanges = new EventEmitter(), tabChanges = new EventEmitter(), configChanges = new EventEmitter();
+const configValues = new Map();
 const inputQueue = [];
 let clipboard = '';
 let state = {};
 const disposable = () => ({ dispose() {} });
 function doc(uri, text) {
   return {
-    uri, isDirty: false, text, get lineCount() { return this.text.split('\n').length; },
+    uri, isDirty: false, version: 1, text, get lineCount() { return this.text.split('\n').length; },
     getText() { return this.text; }, lineAt(i) { return { text: this.text.split('\n')[i] ?? '' }; },
     validateRange(range) {
       return new Range(Math.min(range.start.line, this.lineCount - 1), range.start.character,
@@ -64,7 +73,7 @@ function doc(uri, text) {
   };
 }
 const vscode = {
-  Uri, Position, Range, Selection: Range, EventEmitter,
+  Uri, Position, Range, Selection: Range, MarkdownString, TabInputTextDiff, EventEmitter,
   CommentMode: { Preview: 1, Editing: 0 }, CommentThreadState: { Resolved: 1, Unresolved: 0 },
   CommentThreadCollapsibleState: { Collapsed: 0, Expanded: 1 }, TreeItemCollapsibleState: { None: 0, Collapsed: 1 },
   TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
@@ -96,7 +105,7 @@ const vscode = {
     get textDocuments() { return [...documents.values()]; },
     getConfiguration(section) {
       assert.equal(section, 'localdiffreview', 'all settings must use the unified namespace');
-      return { get(_name, fallback) { return fallback; } };
+      return { get(name, fallback) { return configValues.has(name) ? configValues.get(name) : fallback; } };
     },
     registerTextDocumentContentProvider(scheme, provider) { providers.set(scheme, provider); return disposable(); },
     async openTextDocument(uri) {
@@ -108,10 +117,13 @@ const vscode = {
       return documents.get(key);
     },
     fs: { readFile: uri => fs.readFile(uri.fsPath), writeFile: (uri, bytes) => fs.writeFile(uri.fsPath, bytes), stat: uri => fs.stat(uri.fsPath) },
-    onDidChangeTextDocument: documentChanges.event, onDidSaveTextDocument: documentSaves.event
+    onDidChangeTextDocument: documentChanges.event, onDidSaveTextDocument: documentSaves.event,
+    onDidChangeConfiguration: configChanges.event
   },
   window: {
     activeTextEditor: undefined, visibleTextEditors: [],
+    tabGroups: { activeTabGroup: { activeTab: undefined }, all: [], onDidChangeTabs: tabChanges.event },
+    createTextEditorDecorationType(options) { return { options, ...disposable() }; },
     registerFileDecorationProvider() { return disposable(); },
     createTreeView(id, options) {
       const descriptor = viewDescriptors.get(id);
@@ -127,6 +139,8 @@ const vscode = {
     },
     createStatusBarItem() { return { ...disposable(), show() {}, hide() {} }; },
     onDidChangeWindowState: windowChanges.event,
+    onDidChangeActiveTextEditor: activeEditorChanges.event,
+    onDidChangeTextEditorSelection: selectionChanges.event,
     showErrorMessage(message) { throw new Error(message); },
     showWarningMessage: async () => {}, showInformationMessage: async () => {},
     showInputBox: async () => inputQueue.shift(),
@@ -524,7 +538,80 @@ test('extension workflow against a real repository and mock VS Code UI boundary'
       await app.setReviewed('main.ts', false);
       assert.equal(app.fileList.files.find(file => file.path === 'main.ts').reviewed, false);
     });
+    await t.test('lightweight inline blame decorates review diff editors without affecting standalone tabs', async () => {
+      const currentDoc = await vscode.workspace.openTextDocument(main);
+      currentDoc.text = 'before\nnew\nafter\n';
+      currentDoc.version++;
+      const baseDoc = await vscode.workspace.openTextDocument(app.baseUri('main.ts'));
+      let currentDecs = [], baseDecs = [];
+      const currentEditor = {
+        document: currentDoc,
+        selection: new Range(0, 0, 0, 0),
+        get selections() { return [this.selection]; },
+        setDecorations(_type, ranges) { currentDecs = ranges; }
+      };
+      const baseEditor = {
+        document: baseDoc,
+        selection: new Range(1, 0, 1, 0),
+        get selections() { return [this.selection]; },
+        setDecorations(_type, ranges) { baseDecs = ranges; }
+      };
+      const prevEditor = vscode.window.activeTextEditor;
+      const prevTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+      const readBlame = git.readBlame;
+      let blameCalls = 0;
+      git.readBlame = async (...args) => { blameCalls++; return readBlame(...args); };
+      try {
+        vscode.window.tabGroups.activeTabGroup.activeTab = { input: new TabInputTextDiff(app.baseUri('main.ts'), main) };
+        vscode.window.activeTextEditor = currentEditor;
+        activeEditorChanges.fire(currentEditor);
+        await app.blame.flush();
+        assert.equal(blameCalls, 1);
+        assert.equal(currentDecs.length, 1);
+        assert.match(currentDecs[0].renderOptions.after.contentText, /Local Diff Review Test.*baseline/);
+        assert.match(currentDecs[0].hoverMessage.value, /baseline/);
+
+        // Moving to the modified line uses the cache synchronously and shows uncommitted status.
+        currentEditor.selection = new Range(1, 0, 1, 0);
+        selectionChanges.fire({ textEditor: currentEditor });
+        assert.equal(blameCalls, 1, 'cursor moves inside the same file version reuse cached blame');
+        assert.equal(currentDecs.length, 1);
+        assert.equal(currentDecs[0].renderOptions.after.contentText, 'Not Committed Yet');
+
+        // Switching to the left baseline pane shows blame for the pinned baseline commit.
+        vscode.window.activeTextEditor = baseEditor;
+        activeEditorChanges.fire(baseEditor);
+        await app.blame.flush();
+        assert.equal(currentDecs.length, 0, 'clears decoration from previously active pane');
+        assert.equal(baseDecs.length, 1);
+        assert.match(baseDecs[0].renderOptions.after.contentText, /Local Diff Review Test.*baseline/);
+
+        // Switching to a standalone non-diff tab clears decorations and does not duplicate native blame.
+        vscode.window.tabGroups.activeTabGroup.activeTab = { input: { uri: main } };
+        vscode.window.activeTextEditor = currentEditor;
+        activeEditorChanges.fire(currentEditor);
+        await app.blame.flush();
+        assert.equal(baseDecs.length, 0);
+        assert.equal(currentDecs.length, 0);
+
+        // Disabling the inlineBlame setting clears decorations immediately.
+        vscode.window.tabGroups.activeTabGroup.activeTab = { input: new TabInputTextDiff(app.baseUri('main.ts'), main) };
+        currentEditor.selection = new Range(0, 0, 0, 0);
+        activeEditorChanges.fire(currentEditor);
+        await app.blame.flush();
+        assert.equal(currentDecs.length, 1);
+        configValues.set('inlineBlame', false);
+        configChanges.fire({ affectsConfiguration: key => key === 'localdiffreview.inlineBlame' });
+        assert.equal(currentDecs.length, 0);
+      } finally {
+        configValues.delete('inlineBlame');
+        git.readBlame = readBlame;
+        vscode.window.activeTextEditor = prevEditor;
+        vscode.window.tabGroups.activeTabGroup.activeTab = prevTab;
+      }
+    });
   } finally {
+    configValues.clear();
     app?.dispose(); documents.clear(); providers.clear(); treeViews.clear(); commands.clear(); state = {};
     await fs.rm(root, { recursive: true, force: true });
   }

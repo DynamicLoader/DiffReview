@@ -5,6 +5,7 @@ import { Change, ReviewComment, ReviewSession, ReviewStore, Side, captureAnchor,
 import { baselineChoices, listChanges, readBase, relativeFile, resolveCommit, runGit } from './git';
 import { CommentExport, exportData, markdownReview } from './export';
 import { FilesAction, FilesState, ReviewFile, ReviewFilesView } from './filesView';
+import { ReviewBlameController } from './blame';
 import { BASE_SCHEME as SCHEME, FILES_VIEW_ID, NAMESPACE } from './identifiers';
 
 const STORE_KEY = 'reviews.v1';
@@ -17,6 +18,7 @@ export class ReviewExtension implements vscode.Disposable {
   private store: ReviewStore;
   private disposables: vscode.Disposable[] = [];
   readonly controller: vscode.CommentController;
+  readonly blame: ReviewBlameController;
   private filesView: ReviewFilesView;
   private status: vscode.StatusBarItem;
   private threads = new Map<string, vscode.CommentThread>();
@@ -44,9 +46,14 @@ export class ReviewExtension implements vscode.Disposable {
         ? [new vscode.Range(0, 0, document.lineCount - 1, document.lineAt(document.lineCount - 1).text.length)] : []
     };
     this.filesView = new ReviewFilesView(file => this.fileUri(file), action => this.handleFilesAction(action));
+    this.blame = new ReviewBlameController(uri => {
+      const session = this.session;
+      const target = this.targetForUri(uri);
+      return session && target ? { sessionId: session.id, rootPath: session.rootPath, baseSha: session.baseSha, ...target } : undefined;
+    }, () => this.git);
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
     this.status.command = FILES_VIEW_ID + '.focus';
-    this.disposables.push(this.controller, this.filesView, this.status,
+    this.disposables.push(this.controller, this.blame, this.filesView, this.status,
       vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
         provideTextDocumentContent: uri => this.provideBase(uri)
       }));
@@ -257,6 +264,7 @@ export class ReviewExtension implements vscode.Disposable {
     ++this.generation;
     this.disposeThreads();
     this.changes = [];
+    this.blame.invalidate(true);
     this.publishReview();
     await this.save();
     await this.refresh();
@@ -274,6 +282,7 @@ export class ReviewExtension implements vscode.Disposable {
     ++this.generation;
     this.disposeThreads();
     this.changes = [];
+    this.blame.invalidate(true);
     this.publishReview();
     await this.save();
     await this.refresh();
@@ -330,6 +339,7 @@ export class ReviewExtension implements vscode.Disposable {
       this.locations.set(comment.id, location);
       this.syncThread(comment, location);
     }
+    this.blame.invalidate();
     this.publishReview();
   }
   private async sourceFor(comment: ReviewComment, session = this.session): Promise<string> {
@@ -414,6 +424,7 @@ export class ReviewExtension implements vscode.Disposable {
     // The modified URI is the real workspace document; do not make a snapshot here.
     await vscode.commands.executeCommand('vscode.diff', left, right,
       change.path + ' (' + session.baseLabel + ' ↔ workspace)', { preview: true });
+    this.blame.scheduleUpdate();
     if (note) {
       const thread = this.threads.get(note.id);
       if (thread) { thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded; }

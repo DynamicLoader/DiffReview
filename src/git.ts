@@ -2,15 +2,19 @@ import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { Change, parseNameStatus } from './model';
 
-export function runGit(cwd: string, args: string[], executable = 'git'): Promise<string> {
+export function runGit(cwd: string, args: string[], executable = 'git', stdin?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(executable, ['--no-optional-locks', '-c', 'core.quotepath=false', ...args],
+    const child = execFile(executable, ['--no-optional-locks', '-c', 'core.quotepath=false', ...args],
       { cwd, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', timeout: 30000,
         windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
       (error, stdout, stderr) => {
         if (error) { reject(new Error((stderr || error.message).trim())); }
         else { resolve(stdout); }
       });
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin, 'utf8');
+    }
   });
 }
 export async function resolveCommit(root: string, ref: string, git = 'git'): Promise<string> {
@@ -19,6 +23,126 @@ export async function resolveCommit(root: string, ref: string, git = 'git'): Pro
 export async function readBase(root: string, sha: string, file: string, git = 'git'): Promise<string> {
   if (!/^[a-f0-9]{40,64}$/.test(sha)) { throw new Error('Invalid baseline commit'); }
   return runGit(root, ['show', sha + ':' + file], git);
+}
+export async function readBlame(
+  root: string,
+  file: string,
+  options: { sha?: string; contents?: string; line?: number } = {},
+  git = 'git'
+): Promise<string> {
+  const args = ['blame', '--porcelain'];
+  if (options.line !== undefined) {
+    if (!Number.isInteger(options.line) || options.line < 1) { throw new Error('Invalid blame line'); }
+    args.push('-L', options.line + ',' + options.line);
+  }
+  if (options.sha !== undefined) {
+    if (!/^[a-f0-9]{40,64}$/.test(options.sha)) { throw new Error('Invalid baseline commit'); }
+    args.push(options.sha);
+  } else if (options.contents !== undefined) {
+    args.push('--contents', '-');
+  }
+  args.push('--', file);
+  return runGit(root, args, git, options.sha === undefined ? options.contents : undefined);
+}
+
+export interface BlameEntry {
+  sha: string;
+  uncommitted: boolean;
+  author: string;
+  authorMail: string;
+  authorTime: number;
+  summary: string;
+}
+
+const ZERO_SHA = /^0+$/;
+const BLAME_HEADER = /^([0-9a-f]{40,64}) \d+ (\d+)(?: \d+)?$/;
+
+export function parseBlamePorcelain(output: string): Map<number, BlameEntry> {
+  const result = new Map<number, BlameEntry>();
+  if (!output) { return result; }
+  const commits = new Map<string, BlameEntry>();
+  let current: BlameEntry | undefined;
+  let finalLine = -1;
+  let inEntry = false;
+
+  for (const line of output.split(/\r?\n/)) {
+    if (!inEntry) {
+      const match = BLAME_HEADER.exec(line);
+      if (!match) { continue; }
+      const sha = match[1];
+      finalLine = Number(match[2]) - 1;
+      current = commits.get(sha);
+      if (!current) {
+        current = ZERO_SHA.test(sha)
+          ? { sha, uncommitted: true, author: 'Not Committed Yet', authorMail: '', authorTime: 0, summary: 'Uncommitted changes' }
+          : { sha, uncommitted: false, author: '', authorMail: '', authorTime: 0, summary: '' };
+        commits.set(sha, current);
+      }
+      inEntry = true;
+      continue;
+    }
+    if (line.startsWith('\t')) {
+      if (current && finalLine >= 0) { result.set(finalLine, current); }
+      inEntry = false;
+      continue;
+    }
+    if (!current || current.uncommitted) { continue; }
+    if (line.startsWith('author ')) { current.author = line.slice(7); }
+    else if (line.startsWith('author-mail ')) { current.authorMail = line.slice(12).replace(/^<|>$/g, ''); }
+    else if (line.startsWith('author-time ')) { current.authorTime = Number(line.slice(12)) || 0; }
+    else if (line.startsWith('summary ')) { current.summary = line.slice(8); }
+  }
+  return result;
+}
+
+export function formatRelativeTime(epochSeconds: number, nowMs = Date.now()): string {
+  if (!epochSeconds) { return ''; }
+  const diff = Math.max(0, Math.floor(nowMs / 1000 - epochSeconds));
+  if (diff < 60) { return 'just now'; }
+  const mins = Math.floor(diff / 60);
+  if (mins < 60) { return mins === 1 ? '1 min ago' : mins + ' mins ago'; }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) { return hours === 1 ? '1 hour ago' : hours + ' hours ago'; }
+  const days = Math.floor(hours / 24);
+  if (days < 30) { return days === 1 ? '1 day ago' : days + ' days ago'; }
+  const months = Math.floor(days / 30);
+  if (months < 12) { return months === 1 ? '1 month ago' : months + ' months ago'; }
+  const years = Math.floor(days / 365);
+  return years === 1 ? '1 year ago' : years + ' years ago';
+}
+
+export function formatAbsoluteTime(epochSeconds: number): string {
+  if (!epochSeconds) { return ''; }
+  const d = new Date(epochSeconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+export function formatBlameInline(entry: BlameEntry, nowMs = Date.now()): string {
+  if (entry.uncommitted) { return 'Not Committed Yet'; }
+  const who = entry.author || 'Unknown';
+  const when = formatRelativeTime(entry.authorTime, nowMs);
+  const summary = entry.summary.length > 60 ? entry.summary.slice(0, 59) + '…' : entry.summary;
+  return [who + (when ? ', ' + when : ''), summary].filter(Boolean).join(' • ');
+}
+
+function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_{}[\]()#+\-.!|<>]/g, '\\$&');
+}
+
+export function formatBlameHover(entry: BlameEntry, nowMs = Date.now()): string {
+  if (entry.uncommitted) { return '**Uncommitted changes**'; }
+  const who = escapeMarkdown(entry.author || 'Unknown');
+  const mail = entry.authorMail ? ' \\<' + escapeMarkdown(entry.authorMail) + '\\>' : '';
+  const when = formatRelativeTime(entry.authorTime, nowMs);
+  const abs = formatAbsoluteTime(entry.authorTime);
+  const timePart = when && abs ? when + ' (' + abs + ')' : when || abs;
+  const header = '**' + who + '**' + mail + (timePart ? ' · ' + timePart : '');
+  const parts = [header];
+  if (entry.summary) { parts.push(escapeMarkdown(entry.summary)); }
+  parts.push('`' + entry.sha.slice(0, 8) + '`');
+  return parts.join('\n\n');
 }
 export async function listChanges(root: string, sha: string, git = 'git'): Promise<Change[]> {
   const [tracked, untracked] = await Promise.all([

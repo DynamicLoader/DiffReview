@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { captureAnchor, locateAnchor, parseNameStatus, hash, fenced } = require('../dist/model');
-const { runGit, resolveCommit, readBase, listChanges, relativeFile, baselineChoices } = require('../dist/git');
+const { runGit, resolveCommit, readBase, readBlame, parseBlamePorcelain, formatRelativeTime, formatBlameInline, formatBlameHover, listChanges, relativeFile, baselineChoices } = require('../dist/git');
 const { exportData, markdownReview } = require('../dist/export');
 const manifest = require('../package.json');
 
@@ -190,5 +190,77 @@ test('real Git repo: pinned base, staged, unstaged, rename, delete and untracked
   assert.equal(await resolveCommit(root, 'HEAD~1'), sha);
   await assert.rejects(resolveCommit(root, '--help'));
   await assert.rejects(readBase(root, '--bad', 'modify.ts'), /Invalid baseline/);
+  await assert.rejects(readBlame(root, 'modify.ts', { sha: '--bad' }), /Invalid baseline/);
+  await assert.rejects(readBlame(root, 'modify.ts', { line: 0 }), /Invalid blame line/);
   await assert.rejects(fs.stat(path.join(root, 'BAD')));
+});
+
+test('blame porcelain parsing and formatting handle commits, repeats and uncommitted edits', () => {
+  const sha = 'a'.repeat(40);
+  const zero = '0'.repeat(40);
+  const porcelain = [
+    sha + ' 1 1 2',
+    'author Alice',
+    'author-mail <alice@example.com>',
+    'author-time 1700000000',
+    'author-tz +0800',
+    'summary Fix *anchor* <edge>',
+    'filename file.ts',
+    '\tauthor fake line',
+    sha + ' 2 2',
+    '\tsummary fake line',
+    zero + ' 3 3 1',
+    'author External file (--contents)',
+    'author-mail <external.file>',
+    'author-time 1700000100',
+    'summary Version of file.ts from standard input',
+    'filename file.ts',
+    '\tconst edited = true;'
+  ].join('\n');
+  const map = parseBlamePorcelain(porcelain);
+  assert.equal(map.size, 3);
+  assert.equal(map.get(0).author, 'Alice');
+  assert.equal(map.get(0).authorMail, 'alice@example.com');
+  assert.equal(map.get(0).summary, 'Fix *anchor* <edge>');
+  assert.equal(map.get(1), map.get(0), 'repeated commits share parsed metadata');
+  assert.equal(map.get(2).uncommitted, true);
+  assert.equal(map.get(2).author, 'Not Committed Yet');
+  assert.equal(formatRelativeTime(1700000000, 1700000000 * 1000 + 3 * 86400 * 1000), '3 days ago');
+  assert.equal(formatBlameInline(map.get(0), 1700000000 * 1000 + 3600 * 1000), 'Alice, 1 hour ago • Fix *anchor* <edge>');
+  assert.equal(formatBlameInline(map.get(2)), 'Not Committed Yet');
+  const hover = formatBlameHover(map.get(0), 1700000000 * 1000 + 3600 * 1000);
+  assert.match(hover, /Alice/);
+  assert.match(hover, /`aaaaaaaa`/);
+  assert.equal(formatBlameHover(map.get(2)), '**Uncommitted changes**');
+  assert.equal(parseBlamePorcelain('').size, 0);
+});
+
+test('readBlame reads pinned baseline commits, working tree contents and single lines', async t => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'localdiffreview-blame-'));
+  t.after(() => fs.rm(repo, { recursive: true, force: true }));
+  await runGit(repo, ['init', '-q']);
+  await runGit(repo, ['config', 'user.name', 'Alice']);
+  await runGit(repo, ['config', 'user.email', 'alice@example.invalid']);
+  await fs.writeFile(path.join(repo, 'app.ts'), 'one\ntwo\nthree\n');
+  await runGit(repo, ['add', 'app.ts']);
+  await runGit(repo, ['commit', '-qm', 'initial commit']);
+  const firstSha = await resolveCommit(repo, 'HEAD');
+  await fs.writeFile(path.join(repo, 'app.ts'), 'one\ntwo-v2\nthree\n');
+  await runGit(repo, ['add', 'app.ts']);
+  await runGit(repo, ['commit', '-qm', 'second commit']);
+  const secondSha = await resolveCommit(repo, 'HEAD');
+
+  const currentMap = parseBlamePorcelain(await readBlame(repo, 'app.ts', { contents: 'one\ntwo-v2\nthree-unsaved\n' }));
+  assert.equal(currentMap.get(0).sha, firstSha);
+  assert.equal(currentMap.get(1).sha, secondSha);
+  assert.equal(currentMap.get(1).summary, 'second commit');
+  assert.equal(currentMap.get(2).uncommitted, true);
+
+  const baseMap = parseBlamePorcelain(await readBlame(repo, 'app.ts', { sha: firstSha }));
+  assert.equal(baseMap.get(1).sha, firstSha);
+  assert.equal(baseMap.get(1).summary, 'initial commit');
+
+  const singleMap = parseBlamePorcelain(await readBlame(repo, 'app.ts', { contents: 'one\ntwo-v2\nthree\n', line: 2 }));
+  assert.equal(singleMap.size, 1);
+  assert.equal(singleMap.get(1).sha, secondSha);
 });
