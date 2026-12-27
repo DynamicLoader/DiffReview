@@ -6,7 +6,7 @@
   "publisher": "DynamicLoader",
   "repository": {
     "type": "git",
-    "url": "https://github.com/DynamicLoader/DiffReiew.git"
+    "url": "https://github.com/DynamicLoader/DiffReview.git"
   },
   "license": "BSD-3-Clause",
   "icon": "media/review.png",
@@ -274,7 +274,7 @@
     "@types/node": "^22.0.0",
     "@types/vscode": "1.96.0",
     "@vscode/test-electron": "^2.5.0",
-    "@vscode/vsce": "^3.0.0",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "^5.7.0"
   }
 }

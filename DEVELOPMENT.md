@@ -11,25 +11,25 @@ npm run package
 
 安装包输出到 `deliverables/`。验证范围见 [TESTING.md](TESTING.md)。
 
-## 自动发布到 VS Code Marketplace
+## 自动发布（推送到 `main` 即自动递增版本并发布）
 
-`.github/workflows/publish.yml` 在推送 `v*` 标签时执行：校验版本 → 安装依赖 → 类型检查和测试 → 打包 → 保存 VSIX artifact → 发布到 Marketplace。仅接受与 `package.json` 完全匹配的稳定版本标签，例如 `v0.1.19`；`package-lock.json` 中的版本也必须一致。测试或打包失败会停止发布。
+[.github/workflows/publish.yml](.github/workflows/publish.yml) 在每次推送到 `main` 分支时自动触发（无需手动改版本号或打 tag），拆分为三个阶段：
 
-首次配置时，确认 Marketplace 中已有 publisher **DynamicLoader**，且使用的发布身份拥有该 publisher 的发布权限。可选择以下一种认证方式：
+1. **`build`**：检出最新 `main` → 自动递增 patch 版本号（如 `0.1.20` → `0.1.21`，同步更新 `package.json` 与 `package-lock.json`）→ 类型检查 → 单元测试 → 打包 VSIX → 保存 artifact → 回推 `chore(release): v<version> [skip ci]` 提交和对应 `v<version>` 标签。测试或打包失败不会回推版本号。
+2. **`github-release`**：零额外配置，自动创建对应 `v<version>` 的 GitHub Release，生成变更日志并挂载 `.vsix` 安装包。
+3. **`marketplace`**：在 `marketplace` 环境中发布到 VS Code Marketplace。支持三种认证方式（按优先级自动选择）：
+   - **Trusted Publishing / OIDC（默认推荐，零密钥）**：无需在 GitHub 存任何 secret 或配置 Azure。只需在 [Visual Studio Marketplace 管理后台](https://marketplace.visualstudio.com/manage) 进入 Publisher **DynamicLoader** → **Trusted Publishing** → **Create**，填写：
+     - **Repository Owner**：`DynamicLoader`
+     - **Repository**：`DiffReview`
+     - **Workflow**：`publish.yml`
+     - **Environment**：`marketplace`
+     并在 GitHub 仓库 **Settings → Environments** 创建名为 `marketplace` 的环境（注意：**不要**把该环境的部署限制为仅 `v*` 标签，应允许 `main` 分支，因为工作流是在 `main` 推送事件上运行的）。未配置 `AZURE_CLIENT_ID` 和 `VSCE_PAT` 时，工作流自动使用 `vsce publish --oidc` 发布。
+   - **Microsoft Entra ID（可选）**：在 GitHub 仓库 Variables 中配置 `AZURE_CLIENT_ID` 和 `AZURE_TENANT_ID`，并将对应主体添加到 Marketplace publisher（subject 为 `repo:DynamicLoader/DiffReview:environment:marketplace`）。工作流通过 `azure/login` 登录，再用 `vsce publish --azure-credential` 发布。
+   - **PAT（兼容旧配置）**：在仓库 Secrets 中配置 `VSCE_PAT`（不设置 `AZURE_CLIENT_ID`）。微软已宣布全局 PAT 于 2026-12-01 停用，新配置请直接使用 Trusted Publishing。
 
-- **Microsoft Entra ID / OIDC（推荐）**：在仓库 **Settings → Environments** 创建 `marketplace` 环境，部署标签限制为 `v*`。为应用或托管身份配置 GitHub 联合凭据，issuer 为 `https://token.actions.githubusercontent.com`，audience 为 `api://AzureADTokenExchange`，subject 为 `repo:DynamicLoader/DiffReiew:environment:marketplace`（fork 或迁移仓库时替换仓库名）。将该身份添加到 Marketplace publisher 并授予 Contributor；在 GitHub 仓库 **Settings → Secrets and variables → Actions → Variables** 配置 `AZURE_CLIENT_ID` 和 `AZURE_TENANT_ID`。工作流通过 `azure/login` 登录，再用 `vsce publish --azure-credential` 发布。配置细节见 [Azure Login 的 OIDC 文档](https://github.com/Azure/login#login-with-openid-connect-oidc-recommended)和 [VS Code 官方发布指南](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#secure-automated-publishing-to-visual-studio-marketplace)。
-- **PAT**：在 Azure DevOps 创建具有 **Marketplace → Manage** 权限、覆盖 **All accessible organizations** 的 Personal Access Token；在上述仓库设置的 **Secrets** 中添加 `VSCE_PAT`，并保持 `AZURE_CLIENT_ID` 未设置。该 token 所属账户需要有 publisher 发布权限。微软已宣布全局 PAT 于 **2026-12-01** 停用，新配置建议使用 Entra ID，见 [官方说明](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#get-a-personal-access-token)。
+### 使用说明
 
-发版示例（将版本号替换为本次版本）：
-
-```sh
-npm version 0.1.19 --no-git-tag-version
-git add package.json package-lock.json
-git commit -m "Release 0.1.19"
-git tag v0.1.19
-git push origin HEAD
-git push origin v0.1.19
-```
-
-发版前先提交本次功能修改和工作流。包名自动使用当前版本，输出为 `deliverables/local-diff-review-<version>.vsix`。也可在 Actions 中手动运行工作流，运行目标必须选择对应版本标签；同一 Marketplace 版本不可重复发布。
-
+- **日常发版**：直接推送代码到 `main` 即可自动递增 patch 版本并发布。
+- **跳过某次推送的发版**：在 commit message 中包含 `[skip release]`（或 `[skip ci]`）。
+- **发 minor / major 版本**：在 GitHub Actions 页面点击 **Run workflow**，选择 `bump: minor` 或 `bump: major` 手动触发。
+- **注意**：由于 CI 会往 `main` 回推一个 `chore(release): v... [skip ci]` 提交，本地下次推送前执行一次 `git pull --rebase` 即可；若为 `main` 开启了分支保护，需确保允许 GitHub Actions 推送或放开该限制。

@@ -1,30 +1,181 @@
-name: Publish to VS Code Marketplace
+name: Publish Extension
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type'
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      publish_marketplace:
+        description: 'Publish to VS Code Marketplace'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: marketplace-publish
+  group: extension-publish
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
+    name: Bump version, test & package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.guard.outputs.should_release }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      vsix: ${{ steps.release.outputs.vsix }}
+      vsix_name: ${{ steps.release.outputs.vsix_name }}
+    steps:
+      - name: Check out latest main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Check whether release should run
+        id: guard
+        shell: bash
+        run: |
+          MSG="$(git log -1 --pretty=%s)"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && ( "$MSG" == chore\(release\):* || "$MSG" == *"[skip release]"* ) ]]; then
+            echo "Skipping release for commit: $MSG"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.guard.outputs.should_release == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        if: steps.guard.outputs.should_release == 'true'
+        run: npm ci
+
+      - name: Auto-bump version
+        id: release
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          BUMP="${INPUT_BUMP:-patch}"
+          case "$BUMP" in
+            patch|minor|major) ;;
+            *) echo "::error::Invalid bump type: $BUMP"; exit 1 ;;
+          esac
+          npm version "$BUMP" --no-git-tag-version
+          node <<'NODE'
+          const fs = require('node:fs');
+          const manifest = require('./package.json');
+          const lock = require('./package-lock.json');
+          const version = manifest.version;
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+            throw new Error(`Invalid release version: ${version}`);
+          }
+          if (lock.version !== version || lock.packages[''].version !== version) {
+            throw new Error('package-lock.json version must match package.json.');
+          }
+          const tag = `v${version}`;
+          const vsixName = `${manifest.name}-${version}.vsix`;
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,
+            `version=${version}\ntag=${tag}\nvsix=deliverables/${vsixName}\nvsix_name=${vsixName}\n`);
+          NODE
+
+      - name: Type check
+        if: steps.guard.outputs.should_release == 'true'
+        run: npm run check
+
+      - name: Run tests
+        if: steps.guard.outputs.should_release == 'true'
+        run: npm test
+
+      - name: Package extension
+        if: steps.guard.outputs.should_release == 'true'
+        run: npm run package
+
+      - name: Save VSIX artifact
+        if: steps.guard.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-vsix
+          path: ${{ steps.release.outputs.vsix }}
+          if-no-files-found: error
+
+      - name: Commit version bump and push tag
+        if: steps.guard.outputs.should_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore(release): ${TAG} [skip ci]"
+          git tag "$TAG"
+          git push origin main "$TAG"
+
+  github-release:
+    name: Create GitHub Release
+    needs: build
+    if: needs.build.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-vsix
+          path: deliverables
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VSIX_PATH: ${{ needs.build.outputs.vsix }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$VSIX_PATH" --clobber
+          else
+            gh release create "$TAG" "$VSIX_PATH" --title "$TAG" --generate-notes
+          fi
+
+  marketplace:
+    name: Publish to VS Code Marketplace
+    needs: build
+    if: needs.build.outputs.should_release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_marketplace)
     runs-on: ubuntu-latest
     environment: marketplace
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Check out release
+      - name: Check out release tag
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.build.outputs.tag }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -33,63 +184,21 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Validate release version
-        id: release
-        shell: bash
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs');
-          const manifest = require('./package.json');
-          const lock = require('./package-lock.json');
-          const version = manifest.version;
-          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
-            throw new Error('Marketplace releases require a stable version such as 0.1.19.');
-          }
-          if (process.env.GITHUB_REF !== `refs/tags/v${version}`) {
-            throw new Error(`Run this workflow on the v${version} tag matching package.json.`);
-          }
-          if (lock.version !== version || lock.packages[''].version !== version) {
-            throw new Error('package-lock.json version must match package.json.');
-          }
-          fs.appendFileSync(process.env.GITHUB_OUTPUT,
-            `vsix=deliverables/${manifest.name}-${version}.vsix\n`);
-          NODE
-
-      - name: Validate publishing credentials
-        shell: bash
-        env:
-          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          if [[ -n "$AZURE_CLIENT_ID" ]]; then
-            if [[ -z "$AZURE_TENANT_ID" ]]; then
-              echo '::error::Set the AZURE_TENANT_ID repository variable for Entra ID publishing.'
-              exit 1
-            fi
-          elif [[ -z "$VSCE_PAT" ]]; then
-            echo '::error::Configure Entra ID variables or the VSCE_PAT repository secret. See DEVELOPMENT.md.'
-            exit 1
-          fi
-
       - name: Install dependencies
         run: npm ci
 
-      - name: Type check
-        run: npm run check
-
-      - name: Run tests
-        run: npm test
-
-      - name: Package extension
-        run: npm run package
-
-      - name: Save VSIX artifact
-        uses: actions/upload-artifact@v7
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v8
         with:
-          name: marketplace-vsix
-          path: ${{ steps.release.outputs.vsix }}
-          if-no-files-found: error
+          name: release-vsix
+          path: deliverables
+
+      - name: Validate Entra ID configuration
+        if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID == ''
+        shell: bash
+        run: |
+          echo '::error::Set the AZURE_TENANT_ID repository variable for Entra ID publishing.'
+          exit 1
 
       - name: Sign in with Microsoft Entra ID
         if: vars.AZURE_CLIENT_ID != ''
@@ -102,13 +211,19 @@ jobs:
       - name: Publish with Microsoft Entra ID
         if: vars.AZURE_CLIENT_ID != ''
         env:
-          VSIX_PATH: ${{ steps.release.outputs.vsix }}
+          VSIX_PATH: ${{ needs.build.outputs.vsix }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
         run: npx --no-install vsce publish --azure-credential --packagePath "$VSIX_PATH"
 
-      - name: Publish with PAT
+      - name: Publish with Trusted Publishing (OIDC) or PAT
         if: vars.AZURE_CLIENT_ID == ''
+        shell: bash
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          VSIX_PATH: ${{ steps.release.outputs.vsix }}
-        run: npx --no-install vsce publish --packagePath "$VSIX_PATH"
+          VSIX_PATH: ${{ needs.build.outputs.vsix }}
+        run: |
+          if [[ -n "$VSCE_PAT" ]]; then
+            npx --no-install vsce publish --packagePath "$VSIX_PATH"
+          else
+            npx --no-install vsce publish --oidc --packagePath "$VSIX_PATH"
+          fi
